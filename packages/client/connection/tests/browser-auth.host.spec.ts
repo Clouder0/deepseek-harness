@@ -55,8 +55,9 @@ function createAuth(
   store: RecordCredentials,
   maxAgeDays = 30,
   processOwner: object = {},
+  mode: 'required' | 'none' = 'required',
 ): Promise<BrowserAuth> {
-  return BrowserAuth.create(processOwner, credentials(store), maxAgeDays)
+  return BrowserAuth.create(processOwner, credentials(store), maxAgeDays, mode)
 }
 
 function request(url: string, authority = '127.0.0.1:3080', init?: {
@@ -246,5 +247,16 @@ describe('BrowserAuth', () => {
 
     await expect(createAuth(new RecordCredentials(), Number.MAX_SAFE_INTEGER))
       .rejects.toThrow(/safe timestamp range/u)
+  })
+
+  // Local deployment patch: `none` is the single-user LAN policy.
+  it('serves the index and admits /api without a launch token or cookie when authentication is off', async () => {
+    const auth = await createAuth(new RecordCredentials(), 30, {}, 'none')
+    expect(auth.authenticatedUrl('http://192.168.0.182:8888')).toBe('http://192.168.0.182:8888/')
+    const served = response()
+    expect(auth.authorizeIndex(request('/?token=stale', '192.168.0.182:8888'), served.value)).toBe(true)
+    expect(served.state).toEqual({})
+    expect(auth.isAuthenticated(request('/', '192.168.0.182:8888'))).toBe(true)
+    expect(auth.isAuthenticated({ headers: new Headers() })).toBe(true)
   })
 })

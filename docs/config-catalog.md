@@ -361,6 +361,13 @@ export interface ConnectionConfig {
   trustedHosts?: string[]
   /** Absolute browser-session lifetime in days. Default: 30. */
   cookieMaxAgeDays?: number
+  /**
+   * Local deployment patch: `required` keeps the launch-token/cookie exchange
+   * for the served page and its `/api` transport; `none` serves both without
+   * authentication, for a single-user deployment reachable only over a
+   * trusted network. Default: 'required'.
+   */
+  browserAuth?: 'required' | 'none'
   /** Maximum buffered JSON body for every `/api` request. Default: 300 MiB. */
   maxRequestBodyBytes?: number
 }
