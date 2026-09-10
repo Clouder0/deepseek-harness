@@ -96,7 +96,11 @@ One backend serves both dialects: bash and pwsh share the same session machinery
 
 ### Readiness model
 
-Three bounded tiers settle a send: exact stdin-wait evidence from the subprocess provider (Linux only), the verified private prompt marker with an exact printable tail, and output silence (`inferred_idle`); an absolute timeout always bounds the wait. Pwsh startup uses one deadline across its complete setup loop, so an `inferred_idle` follow-up does not restart the bound. Evidence collected before the provider write is discarded at the write boundary, a stdin wait that predates the write is not post-write readiness, and unknown foreground state is never a positive exact-idle signal.
+Three bounded tiers settle a send: exact stdin-wait evidence from the subprocess provider (Linux only), the verified private prompt marker with an exact printable tail, and output silence (`inferred_idle`); an absolute timeout always bounds the wait. A completed controlled prompt schedules a readiness-only inspection immediately — it skips the descendant-tracking refresh, which only teardown and ordinary polling need — and a foreground group already proven to wait on stdin settles that inspection without the ordinary quiet poll interval. Pwsh startup uses one deadline across its complete setup loop, so an `inferred_idle` follow-up does not restart the bound. Evidence collected before the provider write is discarded at the write boundary, a stdin wait that predates the write is not post-write readiness, and unknown foreground state is never a positive exact-idle signal.
+
+### Retained scrollback
+
+The scrollback window keeps the newest lines and UTF-8 bytes under `scrollbackLines` and `scrollbackMaxBytes`. Appends account for the incoming text and project the window back inside its bounds when an append crosses twice a bound; reads and settled sends project first, so an observation always holds exactly the newest text that fits. Bounding runs on encoded bytes, so one trim costs one native encode rather than a walk over the retained text — the cost of a read or a settled command therefore does not grow with the retained size.
 
 ### Send cancellation and teardown
 

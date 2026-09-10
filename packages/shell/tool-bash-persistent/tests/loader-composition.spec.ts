@@ -67,24 +67,79 @@ function text(result: { content: { type: string; text?: string }[] }): string {
   return result.content.filter(block => block.type === 'text').map(block => block.text).join('')
 }
 
+type BashExecutor = (id: string, command: string) => ReturnType<Context['tools']['execute']>
+
+/** Boot the real Loader composition and return a bash executor bound to its agent. */
+async function mountComposition(configLines: readonly string[]): Promise<{ workspace: string; execute: BashExecutor }> {
+  root = await mkdtemp(join(tmpdir(), 'dsh-persistent-bash-loader-'))
+  const configPath = join(root, 'cordis.yml')
+  await writeFile(configPath, configLines
+    .map(line => line.replace('{{workspaceRoot}}', JSON.stringify(root)))
+    .join('\n'))
+
+  context = new Context()
+  context.baseUrl = pathToFileURL(root).href + '/'
+  await context.plugin(Loader)
+  context.loader.builtins.include = Include
+  const modules = new Map<string, unknown>([
+    ['@deepseek-ai/dsh-agent', AgentRegistry],
+    ['@deepseek-ai/dsh-system-prompt', SystemPrompt],
+    ['@deepseek-ai/dsh-tools', ToolRuntime],
+    ['@deepseek-ai/dsh-terminal', TerminalSessionService],
+    ['@deepseek-ai/dsh-test-sandbox', PassthroughSandbox],
+    ['@deepseek-ai/dsh-session-projection', SessionProjectionRegistry],
+    ['@deepseek-ai/dsh-sandbox-policy', SandboxPolicyService],
+    ['@deepseek-ai/dsh-subprocess-local', LocalSubprocessRuntime],
+    ['@deepseek-ai/dsh-terminal-bash', TerminalLocal],
+    ['@deepseek-ai/dsh-tool-bash-persistent', ToolBashPersistent],
+  ])
+  context.loader.internal = {
+    version: 'v2',
+    async import(specifier: string) {
+      if (!modules.has(specifier)) throw new Error(`unexpected Loader import: ${specifier}`)
+      return modules.get(specifier)
+    },
+  } as unknown as NonNullable<typeof context.loader.internal>
+  await context.loader.create({ name: 'cordis:include', config: { path: pathToFileURL(configPath).href } })
+  await context.loader.await()
+
+  const owner = agent(context, root)
+  const signal = new AbortController().signal
+  return {
+    workspace: root,
+    execute: (id, command) => context!.tools.execute({
+      signal,
+      callId: ToolCallId(id),
+      name: 'bash',
+      arguments: { command },
+      agent: owner,
+    }),
+  }
+}
+
+/** Plugin rows shared by both compositions; the caller supplies the two config blocks. */
+function compositionRows(): string[] {
+  return [
+    "- name: '@deepseek-ai/dsh-agent'",
+    "- name: '@deepseek-ai/dsh-system-prompt'",
+    "- name: '@deepseek-ai/dsh-tools'",
+    "- name: '@deepseek-ai/dsh-terminal'",
+    "- name: '@deepseek-ai/dsh-test-sandbox'",
+    "- name: '@deepseek-ai/dsh-session-projection'",
+    "- name: '@deepseek-ai/dsh-sandbox-policy'",
+    '  config:',
+    '    mode: danger-full-access',
+    '    workspaceRoot: {{workspaceRoot}}',
+    "- name: '@deepseek-ai/dsh-subprocess-local'",
+  ]
+}
+
 const suite = process.platform === 'linux' || process.platform === 'darwin' ? describe : describe.skip
 
 suite('persistent Bash through a real cordis.yml Loader composition', () => {
   it('preserves cwd and environment across calls', async () => {
-    root = await mkdtemp(join(tmpdir(), 'dsh-persistent-bash-loader-'))
-    const configPath = join(root, 'cordis.yml')
-    await writeFile(configPath, [
-      "- name: '@deepseek-ai/dsh-agent'",
-      "- name: '@deepseek-ai/dsh-system-prompt'",
-      "- name: '@deepseek-ai/dsh-tools'",
-      "- name: '@deepseek-ai/dsh-terminal'",
-      "- name: '@deepseek-ai/dsh-test-sandbox'",
-      "- name: '@deepseek-ai/dsh-session-projection'",
-      "- name: '@deepseek-ai/dsh-sandbox-policy'",
-      '  config:',
-      '    mode: danger-full-access',
-      `    workspaceRoot: ${JSON.stringify(root)}`,
-      "- name: '@deepseek-ai/dsh-subprocess-local'",
+    const { workspace, execute } = await mountComposition([
+      ...compositionRows(),
       "- name: '@deepseek-ai/dsh-terminal-bash'",
       '  config:',
       '    pollIntervalMs: 10',
@@ -101,48 +156,12 @@ suite('persistent Bash through a real cordis.yml Loader composition', () => {
       '  config:',
       '    timeoutMs: 5000',
       '',
-    ].join('\n'))
-
-    context = new Context()
-    context.baseUrl = pathToFileURL(root).href + '/'
-    await context.plugin(Loader)
-    context.loader.builtins.include = Include
-    const modules = new Map<string, unknown>([
-      ['@deepseek-ai/dsh-agent', AgentRegistry],
-      ['@deepseek-ai/dsh-system-prompt', SystemPrompt],
-      ['@deepseek-ai/dsh-tools', ToolRuntime],
-      ['@deepseek-ai/dsh-terminal', TerminalSessionService],
-      ['@deepseek-ai/dsh-test-sandbox', PassthroughSandbox],
-      ['@deepseek-ai/dsh-session-projection', SessionProjectionRegistry],
-      ['@deepseek-ai/dsh-sandbox-policy', SandboxPolicyService],
-      ['@deepseek-ai/dsh-subprocess-local', LocalSubprocessRuntime],
-      ['@deepseek-ai/dsh-terminal-bash', TerminalLocal],
-      ['@deepseek-ai/dsh-tool-bash-persistent', ToolBashPersistent],
     ])
-    context.loader.internal = {
-      version: 'v2',
-      async import(specifier: string) {
-        if (!modules.has(specifier)) throw new Error(`unexpected Loader import: ${specifier}`)
-        return modules.get(specifier)
-      },
-    } as unknown as NonNullable<typeof context.loader.internal>
-    await context.loader.create({ name: 'cordis:include', config: { path: pathToFileURL(configPath).href } })
-    await context.loader.await()
 
-    const owner = agent(context, root)
-    const signal = new AbortController().signal
-    const execute = (id: string, command: string) => context!.tools.execute({
-      signal,
-      callId: ToolCallId(id),
-      name: 'bash',
-      arguments: { command },
-      agent: owner,
-    })
-
-    expect(context.tools.schemas().map(schema => schema.name)).toEqual(['bash'])
+    expect(context!.tools.schemas().map(schema => schema.name)).toEqual(['bash'])
     await execute('state', 'export KEEP=loader; mkdir -p nested; cd nested')
     const observed = text(await execute('observe', 'printf "cwd=%s keep=%s\\n" "$PWD" "$KEEP"'))
-    expect(observed).toContain(`cwd=${join(root, 'nested')} keep=loader`)
+    expect(observed).toContain(`cwd=${join(workspace, 'nested')} keep=loader`)
     expect(observed).not.toContain('DSH_PERSISTENT_BASH')
 
     const multiline = text(await execute(
@@ -183,6 +202,43 @@ suite('persistent Bash through a real cordis.yml Loader composition', () => {
 
     const exited = text(await execute('exit', 'exit'))
     expect(exited).toContain('next bash call starts from the workspace')
-    expect(text(await execute('after-exit', 'printf "%s\\n" "$PWD"'))).toBe(`${root}\n[Command finished with exit code 0]`)
+    expect(text(await execute('after-exit', 'printf "%s\\n" "$PWD"'))).toBe(`${workspace}\n[Command finished with exit code 0]`)
   }, 20_000)
+
+  it('keeps a settled command fast once the retained scrollback is full', async () => {
+    const { execute } = await mountComposition([
+      ...compositionRows(),
+      "- name: '@deepseek-ai/dsh-terminal-bash'",
+      '  config:',
+      '    pollIntervalMs: 10',
+      '    exactProbeAfterMs: 20',
+      '    idleSilenceMs: 30000',
+      '    handoffGraceMs: 100',
+      // Shipped retention bounds and a bound generous enough for the fill.
+      '    scrollbackLines: 10000',
+      '    scrollbackMaxBytes: 4194304',
+      '    timeoutMs: 30000',
+      '    disposeGraceMs: 500',
+      "- name: '@deepseek-ai/dsh-tool-bash-persistent'",
+      '  config:',
+      '    timeoutMs: 60000',
+      '',
+    ])
+
+    // ~5 MB of 1000-byte lines pushes the retained window past its byte bound.
+    const fillStartedAt = performance.now()
+    await execute('fill-window', 'yes "$(printf y%.0s $(seq 1 1000))" | head -n 5000')
+    const fillMs = performance.now() - fillStartedAt
+
+    const warmStartedAt = performance.now()
+    const warm = text(await execute('warm-after-fill', "sed -n '1,50p' /etc/hostname >/dev/null; printf 'ok\\n'"))
+    const warmMs = performance.now() - warmStartedAt
+
+    expect(warm).toBe('ok\n[Command finished with exit code 0]')
+    // A full window must not make each settled command re-derive the whole
+    // scrollback: the previous implementation answered this in ~500ms and the
+    // fill above in tens of seconds.
+    expect(warmMs).toBeLessThan(1_000)
+    expect(fillMs).toBeLessThan(30_000)
+  }, 120_000)
 })

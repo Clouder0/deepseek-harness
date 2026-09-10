@@ -28,54 +28,109 @@ import { CONTROLLED_PROMPT, TerminalSanitizer } from './sanitize.ts'
 // Node exposes this package's CommonJS main as default-only, so load its named export through require.
 const { Terminal: HeadlessTerminal } = createRequire(import.meta.url)('@xterm/headless') as typeof import('@xterm/headless')
 
+/**
+ * Keep the newest UTF-8 bytes of `text` that fit in `maxBytes`, dropping a
+ * partial leading character. Bounding runs on encoded bytes, so one trim costs
+ * one native encode instead of a per-character byte walk over the text.
+ * @param text - text to bound.
+ * @param maxBytes - maximum UTF-8 bytes to keep.
+ * @returns the retained tail and whether a prefix was dropped.
+ */
 function utf8Tail(text: string, maxBytes: number): { text: string; truncated: boolean } {
-  if (Buffer.byteLength(text) <= maxBytes) return { text, truncated: false }
-  const chars = Array.from(text)
-  let bytes = 0
-  let start = chars.length
-  while (start > 0) {
-    const next = Buffer.byteLength(chars[start - 1] as string)
-    if (bytes + next > maxBytes) break
-    bytes += next
-    start -= 1
-  }
-  return { text: chars.slice(start).join(''), truncated: true }
+  const bytes = Buffer.from(text)
+  if (bytes.length <= maxBytes) return { text, truncated: false }
+  let start = bytes.length - maxBytes
+  while (start < bytes.length && ((bytes[start] as number) & 0xc0) === 0x80) start += 1
+  return { text: bytes.toString('utf8', start), truncated: true }
 }
 
-class BoundedTextBuffer {
+/** Count newlines without splitting the text into an array. */
+function countNewlines(text: string): number {
+  let count = 0
+  for (let index = text.indexOf('\n'); index >= 0; index = text.indexOf('\n', index + 1)) count += 1
+  return count
+}
+
+/**
+ * Multiple of a bound an append may reach before the window is projected back
+ * inside it. Projection is a tail cut, so deferring it cannot change what an
+ * observation returns; it only amortizes the trim over the appended bytes.
+ */
+const PROJECTION_HIGH_WATER = 2
+
+/**
+ * Tail-keeping window bounded by line count and UTF-8 bytes. Appends account
+ * for the incoming text and project only after crossing the high-water multiple
+ * of a bound; {@link snapshot} and {@link consume} project unconditionally, so
+ * every observed window still holds exactly the newest text that fits.
+ *
+ * Projection is a tail cut performed by {@link utf8Tail}, whose byte encoding
+ * requires well-formed text; the terminal's streaming decoder never emits an
+ * unpaired surrogate.
+ */
+export class BoundedTextBuffer {
   private value = ''
   private dropped = false
+  private bytes = 0
+  private newlines = 0
 
   constructor(
     private readonly maxBytes: number,
     private readonly maxLines?: number,
   ) {}
 
+  /**
+   * Account for newly produced text.
+   * @param text - sanitized text to append to the window.
+   */
   append(text: string): void {
     if (text.length === 0) return
     this.value += text
-    if (this.maxLines !== undefined) {
-      const lines = this.value.split('\n')
-      if (lines.length > this.maxLines) {
-        this.value = lines.slice(lines.length - this.maxLines).join('\n')
-        this.dropped = true
-      }
-    }
-    const tail = utf8Tail(this.value, this.maxBytes)
-    this.value = tail.text
-    this.dropped ||= tail.truncated
+    this.bytes += Buffer.byteLength(text)
+    this.newlines += countNewlines(text)
+    if (this.bytes > this.maxBytes * PROJECTION_HIGH_WATER
+      || (this.maxLines !== undefined && this.newlines + 1 > this.maxLines * PROJECTION_HIGH_WATER)) this.project()
   }
 
+  /**
+   * Consume the retained window and its truncation state, clearing both.
+   * @returns the retained text and whether earlier text was dropped.
+   */
   consume(): TerminalSendRead {
+    this.project()
     const delta = this.value
     const truncated = this.dropped
     this.value = ''
     this.dropped = false
+    this.bytes = 0
+    this.newlines = 0
     return { delta, truncated }
   }
 
+  /**
+   * Read the retained window without consuming it.
+   * @returns the retained text and whether earlier text was dropped.
+   */
   snapshot(): { text: string; truncated: boolean } {
+    this.project()
     return { text: this.value, truncated: this.dropped }
+  }
+
+  /** Cut the window back to its bounds; a no-op while it already fits. */
+  private project(): void {
+    const lineExcess = this.maxLines === undefined ? 0 : this.newlines + 1 - this.maxLines
+    if (lineExcess <= 0 && this.bytes <= this.maxBytes) return
+    if (lineExcess > 0) {
+      let cut = 0
+      for (let remaining = lineExcess; remaining > 0; remaining -= 1) {
+        cut = this.value.indexOf('\n', cut) + 1
+      }
+      this.value = this.value.slice(cut)
+    }
+    this.value = utf8Tail(this.value, this.maxBytes).text
+    this.bytes = Buffer.byteLength(this.value)
+    this.newlines = countNewlines(this.value)
+    this.dropped = true
   }
 }
 
