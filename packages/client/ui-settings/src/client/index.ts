@@ -55,7 +55,12 @@ export function apply(ctx: Context): void {
   const schema = new SettingsSchemaService(ctx)
   // Resolved once here, where `remote` is declared in this plugin's own
   // `inject`; the binder hands the same answer to every scope it binds.
-  const persistence = ctx.remote.$host.isLoopback ? 'host' : 'memory'
+  // Local deployment patch: this single-user LAN deployment serves the page
+  // over its network address, where the upstream loopback gate left every
+  // settings surface unavailable. Host persistence is unconditional here; the
+  // Host enforces no loopback rule of its own, and the browser session cookie
+  // still gates every /api request.
+  const persistence = 'host' as const
   const mirror = new SettingsDescribeMirror(ctx, persistence)
   ctx.effect(() => {
     const disposers = [

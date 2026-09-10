@@ -195,8 +195,24 @@ describe('ui-settings-models apply', () => {
     expect(() => b.locale.register('settings.models', 'en', {})).not.toThrow()
   })
 
-  it('keeps remote-browser acknowledgement in process memory', async () => {
-    const b = await bench(false)
+  it('reads remote-browser acknowledgement from the Host section', async () => {
+    // Local deployment patch: Host persistence is unconditional, so a network
+    // browser follows the durable Host section instead of a process-local one.
+    // This mock document serves the namespace, as the deployed home does.
+    const mock = RemoteMock.create().load(remoteDefaultResponses)
+    mock.remote.settings.describe.mockResolvedValue(ok({
+      writable: true,
+      hasDocument: false,
+      namespaces: [{
+        ns: WELCOME_NOTICE_SETTINGS_NAMESPACE,
+        schema: {},
+        value: {},
+        applies: 'live' as const,
+        secrets: [],
+        revision: 0,
+      }],
+    }))
+    const b = await bench(false, mock)
     declare(b.slots)
     await b.ctx.plugin({ inject: [...inject], apply }).await()
     const entry = b.slots.entries('settings.onboarding')

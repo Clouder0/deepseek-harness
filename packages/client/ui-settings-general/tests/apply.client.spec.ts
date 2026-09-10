@@ -180,16 +180,17 @@ describe('ui-settings-general apply', () => {
     await vi.waitFor(() => { expect(c.mock.log.calls('settings/describe')).toHaveLength(3) })
   })
 
-  it('withholds the Host document action off-loopback', async ({ mock, start }) => {
+  it('seats the Host document action on a network authority as well', async ({ mock, start }) => {
     const loopbackUrl = location.href
     setPageUrl('http://198.51.100.7:3000/')
     onTestFinished(() => { setPageUrl(loopbackUrl) })
-    const { c } = await client(mock, start)
+    const { c } = await client(mock, start, true)
     expect(c.connection.isLoopback).toBe(false)
-    expect(ownEntries(c, 'settings.action')).toEqual([])
-    // Off-loopback settings stay process-local: no describe read, so the browser language stands.
-    expect(c.mock.log.calls('settings/describe')).toEqual([])
-    expect(c.ctx.locale.getSnapshot().active).toBe('en')
+    // Local deployment patch: Host persistence is unconditional, so a network
+    // page reads the document and follows the Host language like a loopback one.
+    expectSeated(c)
+    expect(c.ctx.locale.getSnapshot().active).toBe('zh')
+    expect(c.mock.log.calls('settings/describe')).toHaveLength(2)
     await c.unload(SELF)
     await c.flush()
     for (const [name] of SEATS) expect(ownEntries(c, name)).toEqual([])
