@@ -244,9 +244,12 @@ export interface SubprocessTerminalHandle {
   write(data: string): Promise<void>
   /**
    * Inspect the current foreground process group.
+   * @param options - `trackDescendants: false` serves a readiness-only probe and
+   *   skips the provider's descendant-tracking refresh; teardown, signalling, and
+   *   ordinary polls keep tracking.
    * @returns its id and input-wait fact, or undefined when no foreground group can be resolved.
    */
-  inspectForeground(): Promise<SubprocessTerminalForeground | undefined>
+  inspectForeground(options?: { trackDescendants?: boolean }): Promise<SubprocessTerminalForeground | undefined>
   /**
    * Deliver a signal to the current foreground process group.
    * @param signal - permitted terminal signal.

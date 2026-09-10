@@ -474,6 +474,7 @@ export class LocalPtySession implements TerminalBackendSession {
   private onData(data: string): void {
     const sanitized = this.sanitizer.push(data)
     this.appendOutput(sanitized.text)
+    const promptTextWasSeen = this.promptTextSeen
     if (sanitized.prompt) {
       // TODO(pty-delayed-signal-prompt): With a reproducer, define a marker-generation boundary
       // before attributing a signal-delayed prompt to a later send.
@@ -489,6 +490,17 @@ export class LocalPtySession implements TerminalBackendSession {
       this.promptTail += sanitized.promptTail.slice(0, remaining)
       if (sanitized.promptTail.length > remaining) this.promptTail = `${CONTROLLED_PROMPT}\0`
       this.promptTextSeen = this.promptTail === CONTROLLED_PROMPT
+      // A completed controlled prompt is readiness evidence worth inspecting
+      // immediately: the check below still requires the shell to own the
+      // foreground and, where the platform proves it, to be blocked on stdin.
+      // A readiness-only probe skips descendant tracking; ordinary polls and
+      // teardown keep it.
+      if (this.promptTextSeen && (!promptTextWasSeen || sanitized.prompt)) {
+        const active = this.active
+        if (active !== undefined && this.pollingReady === active && this.interrupting !== active) {
+          this.schedulePoll(active, 0, true)
+        }
+      }
     }
   }
 
@@ -515,16 +527,20 @@ export class LocalPtySession implements TerminalBackendSession {
     this.active?.append(text)
   }
 
-  private schedulePoll(operation: LocalSendOperation, delayMs = this.config.pollIntervalMs): void {
+  private schedulePoll(
+    operation: LocalSendOperation,
+    delayMs = this.config.pollIntervalMs,
+    readinessOnly = false,
+  ): void {
     if (this.active !== operation || this.interrupting === operation || this.polling) return
     if (this.activeTimer !== undefined) clearTimeout(this.activeTimer)
     this.activeTimer = setTimeout(() => {
       this.activeTimer = undefined
-      void this.pollReadiness(operation)
+      void this.pollReadiness(operation, readinessOnly)
     }, delayMs)
   }
 
-  private async pollReadiness(operation: LocalSendOperation): Promise<void> {
+  private async pollReadiness(operation: LocalSendOperation, readinessOnly = false): Promise<void> {
     if (this.active !== operation || this.polling) return
     this.polling = true
     try {
@@ -535,7 +551,7 @@ export class LocalPtySession implements TerminalBackendSession {
       if (this.protocolWorkPending()) await this.drainTerminalProtocol()
       const emulatorWrites = this.emulatorWrites
       const responseWrites = this.responseWrites
-      let foreground = await this.terminal.inspectForeground()
+      let foreground = await this.terminal.inspectForeground({ trackDescendants: !readinessOnly })
       if (this.protocolStateChanged(emulatorWrites, responseWrites)) {
         foreground = await this.inspectForegroundAfterProtocol()
       }
@@ -544,8 +560,14 @@ export class LocalPtySession implements TerminalBackendSession {
       if (this.promptSeen && foreground !== undefined && this.shellPgid === undefined) {
         this.shellPgid = foreground.processGroupId
       }
-      if (this.promptSeen && this.promptTextSeen && idleFor >= this.config.pollIntervalMs
-        && foreground?.processGroupId === this.shellPgid) {
+      // The ordinary prompt path waits one quiet poll interval so delayed
+      // trailing output cannot settle the send. A proven stdin wait is stronger
+      // evidence: the shell owns the foreground and is already blocked reading
+      // input, so no quiet period is required. Platforms that cannot prove the
+      // wait keep the silence requirement.
+      if (this.promptSeen && this.promptTextSeen && foreground !== undefined
+        && foreground.processGroupId === this.shellPgid
+        && (foreground.inputWaiting || idleFor >= this.config.pollIntervalMs)) {
         this.settleActive('stdin_read')
         return
       }

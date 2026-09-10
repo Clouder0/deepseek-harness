@@ -51,6 +51,7 @@ class FakeTerminal implements SubprocessTerminalHandle {
   readonly output = new PassThrough()
   readonly writes: string[] = []
   readonly kills: string[] = []
+  readonly inspections: Array<{ trackDescendants?: boolean } | undefined> = []
   readonly outcome = Promise.withResolvers<SubprocessOutcome>()
   readonly done = this.outcome.promise
   throwWrite = false
@@ -91,7 +92,8 @@ class FakeTerminal implements SubprocessTerminalHandle {
     this.writes.push(data)
   }
 
-  async inspectForeground() {
+  async inspectForeground(options?: { trackDescendants?: boolean }) {
+    this.inspections.push(options)
     const processGroupId = this.inspector.foregroundPgid()
     return processGroupId === undefined
       ? undefined
@@ -1186,6 +1188,68 @@ describe('LocalPtySession readiness and output', () => {
     inspector.pgid = 456
     await vi.advanceTimersByTimeAsync(10)
     expect((await operation.done).waitReason).toBe('stdin_read')
+  })
+
+  it('settles a completed controlled prompt from a proven stdin wait without a poll interval', async () => {
+    vi.useFakeTimers()
+    const terminal = new FakeTerminal()
+    const inspector = new FakeInspector()
+    const session = makeSession(terminal, inspector, config())
+    await initialize(session, terminal)
+    terminal.inspections.length = 0
+
+    inspector.waiting = true
+    const operation = session.startSend({ text: 'echo ready', submit: true })
+    await Promise.resolve()
+    await Promise.resolve()
+    terminal.emitData('ready\r\n\x1b]133;D;0\x07dsh> ')
+    // No timer advance beyond the prompt's own readiness poll: the proven
+    // stdin wait is accepted without the ordinary quiet interval.
+    await vi.advanceTimersByTimeAsync(0)
+    expect(await operation.done).toMatchObject({ waitReason: 'stdin_read' })
+    expect(terminal.inspections).toEqual([undefined, { trackDescendants: false }])
+  })
+
+  it('keeps the quiet interval when the platform cannot prove a stdin wait', async () => {
+    vi.useFakeTimers()
+    const terminal = new FakeTerminal()
+    const inspector = new FakeInspector()
+    const session = makeSession(terminal, inspector, config())
+    await initialize(session, terminal)
+
+    inspector.waiting = false
+    const operation = session.startSend({ text: 'echo ready', submit: true })
+    let settled = false
+    void operation.done.then(() => { settled = true })
+    await Promise.resolve()
+    await Promise.resolve()
+    terminal.emitData('ready\r\n\x1b]133;D;0\x07dsh> ')
+    await vi.advanceTimersByTimeAsync(0)
+    expect(settled).toBe(false)
+    await vi.advanceTimersByTimeAsync(10)
+    expect((await operation.done).waitReason).toBe('stdin_read')
+  })
+
+  it('tracks descendants again on ordinary polls after a readiness-only probe', async () => {
+    vi.useFakeTimers()
+    const terminal = new FakeTerminal()
+    const inspector = new FakeInspector()
+    const session = makeSession(terminal, inspector, config())
+    await initialize(session, terminal)
+    terminal.inspections.length = 0
+
+    const operation = session.startSend({ text: 'run', submit: true })
+    await Promise.resolve()
+    await Promise.resolve()
+    inspector.pgid = 789
+    terminal.emitData('\x1b]133;D;0\x07dsh> ')
+    await vi.advanceTimersByTimeAsync(0)
+    expect(terminal.inspections).toEqual([undefined, { trackDescendants: false }])
+
+    inspector.pgid = 456
+    await vi.advanceTimersByTimeAsync(10)
+    expect((await operation.done).waitReason).toBe('stdin_read')
+    expect(terminal.inspections.at(-1)).toEqual({ trackDescendants: true })
   })
 
   it('falls back to inferred idle when a foreground child emits an inherited prompt marker', async () => {

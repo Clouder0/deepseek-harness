@@ -58,6 +58,10 @@ export interface ProcessInspector {
   /**
    * Report whether the foreground group waits on the terminal shell's stdin.
    *
+   * The shell is the usual waiter, so its own threads are checked before the
+   * process table is walked; both answers rest on the same syscall and tty
+   * evidence.
+   *
    * @param pgid Foreground process-group identifier.
    * @param shellPid Persistent terminal shell process identifier.
    * @returns Whether a group member is blocked reading the shell's terminal input.
@@ -444,15 +448,28 @@ class LinuxProcessInspector extends PosixProcessInspector {
     if (shell === undefined) return false
     const terminalDevice = readLinuxTerminalDevice(this.internals, shellPid, shell.ttyDevice)
     if (terminalDevice === undefined) return false
+    if (shell.pgrp === pgid
+      && this.threadWaitsOnStdin(shellPid, shell.ttyDevice, tables, terminalDevice)) return true
     for (const pid of numericEntries(this.internals, '/proc')) {
+      if (pid === shellPid) continue
       const process = readLinuxStat(this.internals, pid)
       if (process?.pgrp !== pgid) continue
-      for (const tid of numericEntries(this.internals, `/proc/${pid}/task`)) {
-        const syscall = readSyscall(this.internals, pid, tid)
-        if (syscall !== undefined
-          && syscallWaitsOnStdin(this.internals, pid, tid, syscall, tables)
-          && readLinuxTerminalDevice(this.internals, pid, process.ttyDevice, tid) === terminalDevice) return true
-      }
+      if (this.threadWaitsOnStdin(pid, process.ttyDevice, tables, terminalDevice)) return true
+    }
+    return false
+  }
+
+  private threadWaitsOnStdin(
+    pid: number,
+    ttyDevice: number,
+    tables: readonly SyscallTable[],
+    terminalDevice: number,
+  ): boolean {
+    for (const tid of numericEntries(this.internals, `/proc/${pid}/task`)) {
+      const syscall = readSyscall(this.internals, pid, tid)
+      if (syscall !== undefined
+        && syscallWaitsOnStdin(this.internals, pid, tid, syscall, tables)
+        && readLinuxTerminalDevice(this.internals, pid, ttyDevice, tid) === terminalDevice) return true
     }
     return false
   }
