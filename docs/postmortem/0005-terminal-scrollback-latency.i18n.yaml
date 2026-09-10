@@ -1,0 +1,6 @@
+# Bilingual-pair consistency record (docs/i18n/README.md): the git blob hash of each
+# side as of the last confirmed-consistent state. Both languages carry equal authority;
+# after editing either side, bring the other along and re-record with:
+#   pnpm run verify-translation-pairing --write docs/postmortem/0005-terminal-scrollback-latency.md
+0005-terminal-scrollback-latency.md: 4a658c9d443c7944170304d94139b903ed62f48b
+0005-terminal-scrollback-latency.zh.md: f61c72db4ead61581f9a64eb9087c69f7d0b3888
